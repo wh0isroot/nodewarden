@@ -22,7 +22,7 @@ import {
 import { isSafeBackupAttachmentBlobName, verifyBackupArchiveFileNameChecksum } from '../services/backup-archive';
 import { zipSync } from 'fflate';
 
-const BACKUP_JOB_STATE_KEY = 'backup.job.state.v1';
+import { BACKUP_JOB_STATE_KEY, MAINTENANCE_CLOSED_KEY, MaintenanceGate } from './maintenance-gate';
 const BACKUP_JOB_LEASE_MS = 10 * 60 * 1000;
 const BACKUP_JOB_HEARTBEAT_MS = 30 * 1000;
 
@@ -81,29 +81,38 @@ function badRequest(message: string, status: number = 400): Response {
 
 export class BackupTransferRunner {
   private lastHeartbeatAt = 0;
+  private readonly maintenance: MaintenanceGate;
+  private readonly activeJobTokens = new Set<string>();
 
   constructor(
     private readonly state: DurableObjectState,
     private readonly env: Env
   ) {
+    this.maintenance = new MaintenanceGate(state.storage);
   }
 
   private async acquireJob(reason: string): Promise<string | null> {
+    if (this.activeJobTokens.size) return null;
     const nowMs = Date.now();
-    const current = await this.state.storage.get<BackupJobState>(BACKUP_JOB_STATE_KEY);
-    if (current?.expiresAtMs && current.expiresAtMs > nowMs) {
-      return null;
-    }
-
     const token = crypto.randomUUID();
     const nowIso = new Date(nowMs).toISOString();
-    await this.state.storage.put<BackupJobState>(BACKUP_JOB_STATE_KEY, {
-      token,
-      reason,
-      acquiredAt: nowIso,
-      touchedAt: nowIso,
-      expiresAtMs: nowMs + BACKUP_JOB_LEASE_MS,
+    const approved = await this.state.storage.transaction(async (txn) => {
+      if (await txn.get<boolean>(MAINTENANCE_CLOSED_KEY)) return false;
+      const current = await txn.get<BackupJobState>(BACKUP_JOB_STATE_KEY);
+      if (current?.expiresAtMs && current.expiresAtMs > nowMs) return false;
+      // A live execution cannot acquire a second lease merely because it expired.
+      if (this.activeJobTokens.size) return false;
+      await txn.put<BackupJobState>(BACKUP_JOB_STATE_KEY, {
+        token,
+        reason,
+        acquiredAt: nowIso,
+        touchedAt: nowIso,
+        expiresAtMs: nowMs + BACKUP_JOB_LEASE_MS,
+      });
+      return true;
     });
+    if (!approved) return null;
+    this.activeJobTokens.add(token);
     this.lastHeartbeatAt = 0;
     return token;
   }
@@ -128,6 +137,7 @@ export class BackupTransferRunner {
     if (current?.token === token) {
       await this.state.storage.delete(BACKUP_JOB_STATE_KEY);
     }
+    this.activeJobTokens.delete(token);
   }
 
   private async runConfiguredBackup(request: Request): Promise<Response> {
@@ -350,6 +360,31 @@ export class BackupTransferRunner {
     const url = new URL(request.url);
     if (request.method !== 'POST') {
       return badRequest('Not found', 404);
+    }
+
+    const prefix = '/internal/maintenance/';
+    if (url.pathname.startsWith(prefix)) {
+      const action = url.pathname.slice(prefix.length);
+      if (action === 'admit' || action === 'release') {
+        let ticket: string;
+        try {
+          ticket = (await request.json<{ ticket: string }>()).ticket;
+        } catch {
+          return badRequest('Invalid maintenance ticket');
+        }
+        if (!/^[a-f0-9-]{36}$/.test(ticket || '')) return badRequest('Invalid maintenance ticket');
+        if (action === 'admit' && !(await this.maintenance.admit(ticket))) {
+          return badRequest('Maintenance in progress', 503);
+        }
+        if (action === 'release') await this.maintenance.release(ticket);
+        return new Response(null, { status: 204 });
+      }
+      if (action === 'close' || action === 'open') await this.maintenance.setClosed(action === 'close');
+      else if (action !== 'status') return badRequest('Not found', 404);
+      const status = await this.maintenance.status(this.activeJobTokens.size > 0);
+      return new Response(JSON.stringify(status), {
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+      });
     }
 
     if (url.pathname === '/internal/run-configured-backup') {
