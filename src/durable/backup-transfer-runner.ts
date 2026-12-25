@@ -22,7 +22,7 @@ import {
 import { isSafeBackupAttachmentBlobName, verifyBackupArchiveFileNameChecksum } from '../services/backup-archive';
 import { zipSync } from 'fflate';
 
-import { BACKUP_JOB_STATE_KEY, MAINTENANCE_CLOSED_KEY, MaintenanceGate } from './maintenance-gate';
+import { BACKUP_JOB_STATE_KEY, MAINTENANCE_CLOSED_KEY, MaintenanceGate, isMaintenanceArmed } from './maintenance-gate';
 const BACKUP_JOB_LEASE_MS = 10 * 60 * 1000;
 const BACKUP_JOB_HEARTBEAT_MS = 30 * 1000;
 
@@ -365,6 +365,8 @@ export class BackupTransferRunner {
     const prefix = '/internal/maintenance/';
     if (url.pathname.startsWith(prefix)) {
       const action = url.pathname.slice(prefix.length);
+      const armed = isMaintenanceArmed(this.env);
+      if (!armed && action !== 'status') return badRequest('D1 maintenance is not armed', 409);
       if (action === 'admit' || action === 'release') {
         let ticket: string;
         try {
@@ -382,7 +384,7 @@ export class BackupTransferRunner {
       if (action === 'close' || action === 'open') await this.maintenance.setClosed(action === 'close');
       else if (action !== 'status') return badRequest('Not found', 404);
       const status = await this.maintenance.status(this.activeJobTokens.size > 0);
-      return new Response(JSON.stringify(status), {
+      return new Response(JSON.stringify({ armed, ...status, idle: armed && status.idle }), {
         headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
       });
     }

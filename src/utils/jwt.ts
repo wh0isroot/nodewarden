@@ -1,5 +1,12 @@
-import { JWTPayload } from '../types';
+import { Env, JWTPayload } from '../types';
 import { LIMITS } from '../config/limits';
+
+export function jwtSecretUnsafeReason(env: Env): 'missing' | 'too_short' | null {
+  const secret = (env.JWT_SECRET || '').trim();
+  if (!secret) return 'missing';
+  if (secret.length < LIMITS.auth.jwtSecretMinLength) return 'too_short';
+  return null;
+}
 
 const hmacKeyCache = new Map<string, Promise<CryptoKey>>();
 

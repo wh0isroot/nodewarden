@@ -81,8 +81,10 @@ function controlTestEnv(gate: MaintenanceGate) {
   const userId = 'maintenance-test-user';
   const secret = 'maintenance-fixture-signing-key-only';
   let forwards = 0;
+  let forcedDoArmed: boolean | undefined;
   const env = {
     JWT_SECRET: secret,
+    D1_MAINTENANCE_ARMED: 'true',
     DB: {
       prepare() {
         return {
@@ -114,7 +116,9 @@ function controlTestEnv(gate: MaintenanceGate) {
               return new Response(null, { status: 204 });
             }
             if (action === 'close' || action === 'open') await gate.setClosed(action === 'close');
-            return Response.json(await gate.status(false));
+            const armed = forcedDoArmed ?? (env.D1_MAINTENANCE_ARMED === 'true');
+            const status = await gate.status(false);
+            return Response.json({ armed, ...status, idle: armed && status.idle });
           },
         };
       },
@@ -124,6 +128,7 @@ function controlTestEnv(gate: MaintenanceGate) {
     env,
     token: () => createJWT({ sub: userId, email: 'fixture@example.test', name: 'Fixture', sstamp: 'stamp' }, secret),
     demote: () => { role = 'user'; },
+    forceDoArmed: (armed: boolean) => { forcedDoArmed = armed; },
     forwards: () => forwards,
   };
 }
@@ -132,6 +137,11 @@ test('admin controls require an active administrator (fresh role), not a cached 
   const gate = new MaintenanceGate(new MemoryStorage().asDurableStorage());
   const fixture = controlTestEnv(gate);
   const url = 'https://vault.example.test/api/admin/maintenance';
+  const weak = await handleMaintenanceControl(
+    new Request(url + '/close', { method: 'POST' }), { ...fixture.env, JWT_SECRET: 'weak' },
+  );
+  assert.equal(weak?.status, 503);
+  assert.equal(fixture.forwards(), 0);
   const denied = await handleMaintenanceControl(new Request(url + '/close', { method: 'POST' }), fixture.env);
   assert.equal(denied?.status, 401);
   assert.equal(fixture.forwards(), 0);
@@ -167,4 +177,28 @@ test('request wrapper holds ticket until actual work completes and denies work a
   await gate.setClosed(false);
   await assert.rejects(withMaintenanceAdmission(env, async () => { throw new Error('fixture failure'); }));
   assert.equal((await gate.status(false)).activeRequests, 0);
+});
+
+test('unarmed backend never calls the DO and manual status cannot report idle or close', async () => {
+  const gate = new MaintenanceGate(new MemoryStorage().asDurableStorage());
+  const fixture = controlTestEnv(gate);
+  const env = fixture.env;
+  env.D1_MAINTENANCE_ARMED = undefined;
+  const url = 'https://vault.example.test/api/admin/maintenance';
+  const headers = { Authorization: 'Bearer ' + await fixture.token() };
+  assert.equal(await withMaintenanceAdmission(env, async () => 'normal'), 'normal');
+  assert.equal(fixture.forwards(), 0);
+  const status = await handleMaintenanceControl(new Request(url, { headers }), env);
+  assert.deepEqual(await status?.json(), {
+    armed: false, closed: false, activeRequests: 0, backupActive: false, idle: false,
+  });
+  const close = await handleMaintenanceControl(new Request(url + '/close', { method: 'POST', headers }), env);
+  assert.equal(close?.status, 409);
+  assert.equal(fixture.forwards(), 1);
+  await gate.setClosed(true);
+  fixture.forceDoArmed(true);
+  const mixed = await handleMaintenanceControl(new Request(url, { headers }), env);
+  assert.deepEqual(await mixed?.json(), {
+    armed: false, closed: true, activeRequests: 0, backupActive: false, idle: false,
+  });
 });

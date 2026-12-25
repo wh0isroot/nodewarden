@@ -1,3 +1,9 @@
+import type { Env } from '../types';
+
+export function isMaintenanceArmed(env: Env): boolean {
+  return env.D1_MAINTENANCE_ARMED === 'true';
+}
+
 export const MAINTENANCE_CLOSED_KEY = 'maintenance.closed.v1';
 export const BACKUP_JOB_STATE_KEY = 'backup.job.state.v1';
 
