@@ -5,6 +5,7 @@ import { handleRequest } from './router';
 import { StorageService } from './services/storage';
 import { applyCors, jsonResponse } from './utils/response';
 import { runScheduledBackupIfDue } from './handlers/backup';
+import { handleMaintenanceControl, maintenanceUnavailable, withMaintenanceAdmission } from './maintenance';
 import {
   isBackendRequestPath,
   isWebVaultHidden,
@@ -81,6 +82,9 @@ export default {
     const normalizedRequest = normalizeRequestUrl(request);
     const requestPath = new URL(normalizedRequest.url).pathname;
 
+    const control = await handleMaintenanceControl(normalizedRequest, env);
+    if (control) return applyCors(normalizedRequest, control, env);
+
     if (isWebVaultHidden(env) && !isBackendRequestPath(requestPath)) {
       return webVaultNotFoundResponse(normalizedRequest);
     }
@@ -90,36 +94,40 @@ export default {
       return applyCors(normalizedRequest, assetResponse, env);
     }
 
-    await ensureDatabaseInitialized(env);
-    if (dbInitError) {
-      // Log full error server-side, return generic message to client.
-      console.error('DB init error (not forwarded to client):', dbInitError);
-      const resp = jsonResponse(
-        {
-          error: 'Database not initialized',
-          error_description: 'Database initialization failed. Check server logs for details.',
-          ErrorModel: {
-            Message: 'Service temporarily unavailable',
-            Object: 'error',
+    const result = await withMaintenanceAdmission(env, async () => {
+      await ensureDatabaseInitialized(env);
+      if (dbInitError) {
+        // Log full error server-side, return generic message to client.
+        console.error('DB init error (not forwarded to client):', dbInitError);
+        const resp = jsonResponse(
+          {
+            error: 'Database not initialized',
+            error_description: 'Database initialization failed. Check server logs for details.',
+            ErrorModel: {
+              Message: 'Service temporarily unavailable',
+              Object: 'error',
+            },
           },
-        },
-        500
-      );
-      return applyCors(normalizedRequest, resp, env);
-    }
+          500
+        );
+        return resp;
+      }
 
-    const resp = await handleRequest(normalizedRequest, env);
-    return applyCors(normalizedRequest, resp, env);
+      return handleRequest(normalizedRequest, env);
+    });
+    return applyCors(normalizedRequest, result || maintenanceUnavailable(), env);
   },
 
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     void controller;
-    await ensureDatabaseInitialized(env);
-    if (dbInitError) {
-      console.error('Skipping scheduled backup because DB init failed:', dbInitError);
-      return;
-    }
-    ctx.waitUntil(runScheduledBackupIfDue(env).catch((error) => {
+    ctx.waitUntil(withMaintenanceAdmission(env, async () => {
+      await ensureDatabaseInitialized(env);
+      if (dbInitError) {
+        console.error('Skipping scheduled backup because DB init failed:', dbInitError);
+        return;
+      }
+      await runScheduledBackupIfDue(env);
+    }).catch((error) => {
       console.error('Scheduled backup failed:', error);
     }));
   },

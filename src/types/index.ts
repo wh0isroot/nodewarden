@@ -3,6 +3,8 @@ export interface Env {
   DB: D1Database;
   NOTIFICATIONS_HUB: DurableObjectNamespace;
   BACKUP_TRANSFER_RUNNER: DurableObjectNamespace;
+  // Explicitly enabled only for a controlled D1 maintenance release.
+  D1_MAINTENANCE_ARMED?: string;
   ASSETS?: {
     fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
   };
